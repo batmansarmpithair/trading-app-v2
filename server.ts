@@ -120,6 +120,8 @@ async function resolveSessionUserFromRawToken(rawToken: string) {
     userId: user.id,
     handle: profile?.handle || 'trader',
     displayName: profile?.displayName || 'Trader',
+    avatarUrl: profile?.avatarUrl,
+    verified: Boolean(user.emailVerified),
     level: profile?.level ?? 1,
     role: user.role,
   };
@@ -143,14 +145,14 @@ async function resolveSessionUserFromWsTicket(wsTicket: string) {
     userId: user.id,
     handle: profile?.handle || 'trader',
     displayName: profile?.displayName || 'Trader',
+    avatarUrl: profile?.avatarUrl,
+    verified: Boolean(user.emailVerified),
     level: profile?.level ?? 1,
     role: user.role,
   };
 }
 
-async function startServer() {
-  const app = createKeeplineApp();
-  const server = http.createServer(app);
+export function attachKeeplineWebSocketServer(server: http.Server): WebSocketServer {
   const wss = new WebSocketServer({ server, path: '/ws' });
 
   wss.on('connection', async (ws, req) => {
@@ -257,6 +259,14 @@ async function startServer() {
       unregisterWsClient(client);
     });
   });
+
+  return wss;
+}
+
+async function startServer() {
+  const app = createKeeplineApp();
+  const server = http.createServer(app);
+  const wss = attachKeeplineWebSocketServer(server);
 
   // Single shared upstream WebSocket stream for real market ticks
   let lastBroadcastMs = 0;

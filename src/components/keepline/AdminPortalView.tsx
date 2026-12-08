@@ -14,6 +14,8 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { ApiError, apiRequest, uploadBinaryMedia } from '../../lib/apiClient';
 import type {
+  ChatModerationAction,
+  CommunityRulesConfig,
   CourseLesson,
   CourseModule,
   PaymentRecord,
@@ -102,8 +104,25 @@ export const AdminPortalView: React.FC = () => {
   const [courses, setCourses] = useState<AdminCourseRow[]>([]);
   const [users, setUsers] = useState<AdminUserRow[]>([]);
   const [reports, setReports] = useState<
-    { id: string; targetType: string; targetId: string; reason: string; status: string }[]
+    {
+      id: string;
+      targetType: string;
+      targetId: string;
+      reason: string;
+      status: string;
+      createdAt?: string;
+      reporterHandle?: string;
+      targetSummary?: string;
+      targetAuthorId?: string;
+      targetAuthorHandle?: string;
+      targetRemoved?: boolean;
+      resolutionNote?: string;
+    }[]
   >([]);
+  const [reportFilter, setReportFilter] = useState<'all' | 'open' | 'resolved' | 'dismissed'>('all');
+  const [communityModActions, setCommunityModActions] = useState<ChatModerationAction[]>([]);
+  const [communityRules, setCommunityRules] = useState<CommunityRulesConfig | null>(null);
+  const [guidelinesDraft, setGuidelinesDraft] = useState('');
   const [auditLogs, setAuditLogs] = useState<
     { id: string; action: string; resource: string; details: string; createdAt: string }[]
   >([]);
@@ -148,6 +167,8 @@ export const AdminPortalView: React.FC = () => {
         apiRequest<{
           users: AdminUserRow[];
           reports: typeof reports;
+          communityModerationActions?: ChatModerationAction[];
+          communityRules?: CommunityRulesConfig;
           auditLogs: typeof auditLogs;
           xpRules: XpRulesConfig;
           waitlist: typeof waitlist;
@@ -158,6 +179,11 @@ export const AdminPortalView: React.FC = () => {
       setAnalytics(anaRes);
       setUsers(ovRes.users);
       setReports(ovRes.reports);
+      setCommunityModActions(ovRes.communityModerationActions ?? []);
+      if (ovRes.communityRules) {
+        setCommunityRules(ovRes.communityRules);
+        setGuidelinesDraft((ovRes.communityRules.guidelines ?? []).join('\n'));
+      }
       setAuditLogs(ovRes.auditLogs);
       setXpRules(ovRes.xpRules);
       setWaitlist(ovRes.waitlist);
@@ -265,6 +291,52 @@ export const AdminPortalView: React.FC = () => {
     });
     setNotice('Academy XP rules saved.');
     await loadAll();
+  };
+
+  const handleSaveCommunityRules = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!communityRules) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const guidelines = guidelinesDraft
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.length >= 4);
+      await apiRequest('/api/admin/community/rules', {
+        method: 'PATCH',
+        body: {
+          ...communityRules,
+          guidelines,
+        },
+      });
+      setNotice('Community rules and limits saved.');
+      await loadAll();
+    } catch (err) {
+      setError(
+        err instanceof ApiError ? err.message : 'Unable to save community rules.'
+      );
+    }
+  };
+
+  const handleResolveReport = async (
+    reportId: string,
+    action: 'hide_target' | 'dismiss' | 'mute_user' | 'suspend_user'
+  ) => {
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/admin/reports/${reportId}`, {
+        method: 'PATCH',
+        body: { action, muteMinutes: 60 },
+      });
+      setNotice(`Report action "${action}" applied.`);
+      await loadAll();
+    } catch (err) {
+      setError(
+        err instanceof ApiError ? err.message : 'Unable to resolve moderation report.'
+      );
+    }
   };
 
   if (!session) return null;
@@ -1029,97 +1101,323 @@ export const AdminPortalView: React.FC = () => {
         </form>
       )}
 
-      {/* TAB 5: MODERATION, WAITLIST & AUDIT LOGS */}
+      {/* TAB 5: MODERATION, COMMUNITY RULES, WAITLIST & AUDIT LOGS */}
       {tab === 'moderation' && (
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-          <div className="rounded-xl border border-slate-800 bg-[#0B1018] p-5">
-            <h3 className="mb-3 text-sm font-semibold text-slate-100">
-              Moderation Queue ({reports.length})
-            </h3>
-            {reports.length === 0 ? (
-              <p className="text-xs text-slate-500">No reports filed.</p>
-            ) : (
-              <div className="space-y-2 text-xs">
-                {reports.map((r) => (
-                  <div
-                    key={r.id}
-                    className="flex items-center justify-between rounded-lg border border-slate-800/70 bg-[#070A10] px-3 py-2"
-                  >
-                    <div>
-                      <div className="text-slate-200">
-                        {r.targetType} · {r.status}
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+            <div className="rounded-xl border border-slate-800 bg-[#0B1018] p-5">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-slate-100">
+                  Community Reports Queue ({reports.length})
+                </h3>
+                <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#070A10] p-0.5 text-[11px]">
+                  {(['all', 'open', 'resolved', 'dismissed'] as const).map((status) => (
+                    <button
+                      key={status}
+                      type="button"
+                      onClick={() => setReportFilter(status)}
+                      className={`rounded px-2 py-0.5 capitalize ${
+                        reportFilter === status
+                          ? 'bg-slate-800 text-[#D4AF37]'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {status}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {reports.filter((r) => reportFilter === 'all' || r.status === reportFilter)
+                .length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No {reportFilter === 'all' ? '' : reportFilter} reports in queue.
+                </p>
+              ) : (
+                <div className="max-h-96 space-y-2.5 overflow-y-auto pr-1 text-xs">
+                  {reports
+                    .filter((r) => reportFilter === 'all' || r.status === reportFilter)
+                    .map((r) => (
+                      <div
+                        key={r.id}
+                        className="rounded-lg border border-slate-800/70 bg-[#070A10] p-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-mono text-[11px] text-slate-300">
+                            <span className="uppercase text-[#D4AF37]">
+                              {r.targetType}
+                            </span>{' '}
+                            · <span className="capitalize">{r.status}</span>
+                            {r.reporterHandle && (
+                              <span className="text-slate-500">
+                                {' '}
+                                · by @{r.reporterHandle}
+                              </span>
+                            )}
+                          </div>
+                          {r.targetAuthorHandle && (
+                            <span className="font-mono text-[11px] text-slate-400">
+                              Author: @{r.targetAuthorHandle}
+                              {r.targetRemoved ? ' (Removed)' : ''}
+                            </span>
+                          )}
+                        </div>
+                        {r.targetSummary && (
+                          <div className="mt-1.5 rounded border border-slate-800/60 bg-[#05070B] px-2.5 py-1.5 text-[11px] text-slate-300">
+                            {r.targetSummary}
+                          </div>
+                        )}
+                        <div className="mt-1.5 text-[11px] text-slate-400">
+                          Reason: {r.reason}
+                        </div>
+
+                        {r.status === 'open' && (
+                          <div className="mt-2.5 flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleResolveReport(r.id, 'hide_target')}
+                              className="rounded bg-red-500/20 px-2.5 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/30"
+                            >
+                              Hide Content
+                            </button>
+                            {r.targetAuthorId && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleResolveReport(r.id, 'mute_user')
+                                  }
+                                  className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-200 hover:bg-amber-500/20"
+                                >
+                                  Mute Author 60m
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleResolveReport(r.id, 'suspend_user')
+                                  }
+                                  className="rounded border border-red-500/40 px-2.5 py-1 text-[11px] text-red-300 hover:bg-red-500/15"
+                                >
+                                  Suspend Author
+                                </button>
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleResolveReport(r.id, 'dismiss')}
+                              className="rounded border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        )}
                       </div>
-                      <div className="text-[11px] text-slate-500">{r.reason}</div>
+                    ))}
+                </div>
+              )}
+
+              <h3 className="mt-6 mb-2 text-sm font-semibold text-slate-100">
+                Recent Community Moderation Actions ({communityModActions.length})
+              </h3>
+              <div className="max-h-40 space-y-1.5 overflow-y-auto font-mono text-[11px] text-slate-400">
+                {communityModActions.length === 0 ? (
+                  <span>No moderation actions recorded yet.</span>
+                ) : (
+                  communityModActions.slice(0, 25).map((act) => (
+                    <div
+                      key={act.id}
+                      className="rounded border border-slate-800/50 bg-[#070A10] px-2.5 py-1.5"
+                    >
+                      <span className="text-[#D4AF37]">{act.action}</span> · user{' '}
+                      {act.targetUserId ? act.targetUserId.slice(0, 12) : 'system'} ·{' '}
+                      {act.reason}
                     </div>
-                    {r.status === 'open' && (
-                      <div className="flex gap-1.5">
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await apiRequest(`/api/admin/reports/${r.id}`, {
-                              method: 'PATCH',
-                              body: { action: 'hide_target' },
-                            });
-                            await loadAll();
-                          }}
-                          className="rounded bg-red-500/20 px-2 py-1 text-[11px] text-red-300"
-                        >
-                          Hide
-                        </button>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await apiRequest(`/api/admin/reports/${r.id}`, {
-                              method: 'PATCH',
-                              body: { action: 'dismiss' },
-                            });
-                            await loadAll();
-                          }}
-                          className="rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-300"
-                        >
-                          Dismiss
-                        </button>
-                      </div>
-                    )}
+                  ))
+                )}
+              </div>
+            </div>
+
+            {communityRules && (
+              <form
+                onSubmit={handleSaveCommunityRules}
+                className="space-y-4 rounded-xl border border-slate-800 bg-[#0B1018] p-5"
+              >
+                <div className="border-b border-slate-800/70 pb-3">
+                  <h3 className="text-sm font-semibold text-slate-100">
+                    Community Rules &amp; Rate Limits
+                  </h3>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    Configure posting limits, Global Chat slow-mode, media uploads, and published guidelines.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      Max Post Length (chars)
+                    </label>
+                    <input
+                      type="number"
+                      min={200}
+                      max={5000}
+                      value={communityRules.maxPostLength}
+                      onChange={(e) =>
+                        setCommunityRules({
+                          ...communityRules,
+                          maxPostLength: Number(e.target.value),
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-800 bg-[#05070B] px-3 py-1.5 font-mono text-xs text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      Max Chat Length (chars)
+                    </label>
+                    <input
+                      type="number"
+                      min={100}
+                      max={1000}
+                      value={communityRules.maxChatLength}
+                      onChange={(e) =>
+                        setCommunityRules({
+                          ...communityRules,
+                          maxChatLength: Number(e.target.value),
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-800 bg-[#05070B] px-3 py-1.5 font-mono text-xs text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      Max Images Per Post
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={8}
+                      value={communityRules.maxImagesPerPost}
+                      onChange={(e) =>
+                        setCommunityRules({
+                          ...communityRules,
+                          maxImagesPerPost: Number(e.target.value),
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-800 bg-[#05070B] px-3 py-1.5 font-mono text-xs text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      Max Image Size (MB)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={15}
+                      value={communityRules.maxImageMb}
+                      onChange={(e) =>
+                        setCommunityRules({
+                          ...communityRules,
+                          maxImageMb: Number(e.target.value),
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-800 bg-[#05070B] px-3 py-1.5 font-mono text-xs text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      Chat Slow Mode (seconds)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={120}
+                      value={communityRules.slowModeSeconds}
+                      onChange={(e) =>
+                        setCommunityRules({
+                          ...communityRules,
+                          slowModeSeconds: Number(e.target.value),
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-800 bg-[#05070B] px-3 py-1.5 font-mono text-xs text-slate-100"
+                    />
+                  </div>
+                  <label className="flex items-center gap-2 pt-5 text-xs text-slate-200">
+                    <input
+                      type="checkbox"
+                      checked={communityRules.allowImageUploads}
+                      onChange={(e) =>
+                        setCommunityRules({
+                          ...communityRules,
+                          allowImageUploads: e.target.checked,
+                        })
+                      }
+                      className="accent-[#D4AF37]"
+                    />
+                    <span>Allow Chart Image Uploads</span>
+                  </label>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-400">
+                    Community Guidelines (one rule per line)
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={guidelinesDraft}
+                    onChange={(e) => setGuidelinesDraft(e.target.value)}
+                    className="w-full rounded-lg border border-slate-800 bg-[#05070B] px-3 py-2 text-xs text-slate-100"
+                  />
+                </div>
+
+                <InteractiveButton
+                  type="submit"
+                  tone="gold"
+                  className="rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-[#05080E]"
+                >
+                  Save Community Rules
+                </InteractiveButton>
+              </form>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+            <div className="rounded-xl border border-slate-800 bg-[#0B1018] p-5">
+              <h3 className="mb-3 text-sm font-semibold text-slate-100">
+                Course Waitlist Signups ({waitlist.length})
+              </h3>
+              <div className="max-h-56 space-y-1 overflow-y-auto font-mono text-[11px] text-slate-400">
+                {waitlist.length === 0 ? (
+                  <span>No waitlist entries yet.</span>
+                ) : (
+                  waitlist.map((w) => (
+                    <div key={w.id}>
+                      {w.email} · {new Date(w.createdAt).toLocaleDateString()}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-[#0B1018] p-5">
+              <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-100">
+                <Activity className="h-4 w-4 text-[#D4AF37]" />
+                <span>Immutable Security &amp; Audit Log</span>
+              </div>
+              <div className="max-h-56 space-y-1.5 overflow-y-auto font-mono text-[11px] text-slate-400">
+                {auditLogs.map((log) => (
+                  <div
+                    key={log.id}
+                    className="rounded border border-slate-800/50 bg-[#070A10] px-2.5 py-1.5"
+                  >
+                    <span className="text-slate-500">
+                      [{log.createdAt.slice(0, 19).replace('T', ' ')}]
+                    </span>{' '}
+                    <span className="text-[#D4AF37]">{log.action}</span> —{' '}
+                    <span className="text-slate-300">{log.details}</span>
                   </div>
                 ))}
               </div>
-            )}
-
-            <h3 className="mt-6 mb-2 text-sm font-semibold text-slate-100">
-              Course Waitlist Signups ({waitlist.length})
-            </h3>
-            <div className="max-h-36 space-y-1 overflow-y-auto font-mono text-[11px] text-slate-400">
-              {waitlist.length === 0 ? (
-                <span>No waitlist entries yet.</span>
-              ) : (
-                waitlist.map((w) => (
-                  <div key={w.id}>
-                    {w.email} · {new Date(w.createdAt).toLocaleDateString()}
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-slate-800 bg-[#0B1018] p-5">
-            <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-100">
-              <Activity className="h-4 w-4 text-[#D4AF37]" />
-              <span>Immutable Security &amp; Audit Log</span>
-            </div>
-            <div className="max-h-96 space-y-1.5 overflow-y-auto font-mono text-[11px] text-slate-400">
-              {auditLogs.map((log) => (
-                <div
-                  key={log.id}
-                  className="rounded border border-slate-800/50 bg-[#070A10] px-2.5 py-1.5"
-                >
-                  <span className="text-slate-500">
-                    [{log.createdAt.slice(0, 19).replace('T', ' ')}]
-                  </span>{' '}
-                  <span className="text-[#D4AF37]">{log.action}</span> —{' '}
-                  <span className="text-slate-300">{log.details}</span>
-                </div>
-              ))}
             </div>
           </div>
         </div>

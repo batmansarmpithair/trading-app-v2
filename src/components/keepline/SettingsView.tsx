@@ -13,6 +13,7 @@ import {
   ShieldAlert,
   Sliders,
   Trash2,
+  Upload,
   User,
   UserCog,
 } from 'lucide-react';
@@ -23,6 +24,7 @@ import {
   downloadAuthenticatedFile,
   setApiToken,
   setCsrfToken,
+  uploadCommunityMediaWithProgress,
 } from '../../lib/apiClient';
 import type { ProfileVisibility } from '../../server/types';
 
@@ -106,6 +108,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [displayName, setDisplayName] = useState(session?.profile.displayName ?? '');
   const [handle, setHandle] = useState(session?.profile.handle ?? '');
   const [avatarUrl, setAvatarUrl] = useState(session?.profile.avatarUrl ?? '');
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [bio, setBio] = useState(session?.profile.bio ?? '');
   const [profileVisibility, setProfileVisibility] = useState<ProfileVisibility>(
     session?.profile.profileVisibility ??
@@ -649,16 +652,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   )}
                   <div className="min-w-0 flex-1">
                     <label className="mb-1 block text-xs font-medium text-slate-300">
-                      Profile Image URL
+                      Profile Image URL or Upload
                     </label>
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap gap-2">
                       <input
                         type="text"
                         value={avatarUrl}
                         onChange={(e) => setAvatarUrl(e.target.value)}
-                        placeholder="https://... (optional)"
-                        className="w-full border border-slate-800 bg-[#05080E] px-3 py-2 text-xs text-slate-100 outline-none focus:border-[#D4AF37]"
+                        placeholder="https://... or upload an image (optional)"
+                        className="min-w-[200px] flex-1 border border-slate-800 bg-[#05080E] px-3 py-2 text-xs text-slate-100 outline-none focus:border-[#D4AF37]"
                       />
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 border border-white/15 px-3 py-2 text-xs text-slate-200 hover:border-[#D4AF37]">
+                        <Upload className="h-3.5 w-3.5" />
+                        <span>{uploadingAvatar ? 'Uploading...' : 'Upload'}</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/gif"
+                          className="hidden"
+                          disabled={uploadingAvatar}
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = '';
+                            if (!f) return;
+                            clearFeedback();
+                            setUploadingAvatar(true);
+                            try {
+                              const res = await uploadCommunityMediaWithProgress<{
+                                media: { url: string };
+                              }>(f);
+                              setAvatarUrl(res.media.url);
+                              setMsg('Profile image uploaded. Click Save Profile to apply.');
+                            } catch (uploadErr) {
+                              setErr(
+                                uploadErr instanceof ApiError
+                                  ? uploadErr.message
+                                  : 'Avatar upload failed.'
+                              );
+                            } finally {
+                              setUploadingAvatar(false);
+                            }
+                          }}
+                        />
+                      </label>
                       {avatarUrl && (
                         <button
                           type="button"

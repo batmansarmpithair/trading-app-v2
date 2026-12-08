@@ -242,7 +242,11 @@ export function validatePasswordStrength(password: string): string | null {
 export function validateSafeUrl(input?: string): string | undefined {
   if (!input || !input.trim()) return undefined;
   const trimmed = input.trim();
-  if (trimmed.startsWith('/assets/') || trimmed.startsWith('/src/assets/')) {
+  if (
+    trimmed.startsWith('/assets/') ||
+    trimmed.startsWith('/src/assets/') ||
+    trimmed.startsWith('/api/community/media/')
+  ) {
     return trimmed;
   }
   try {
@@ -413,7 +417,7 @@ export function verifyOriginAndContentType(
   }
 
   // Enforce JSON or custom XMLHttpRequest header on state-changing API calls,
-  // while allowing raw binary media uploads to /api/admin/courses/:id/media
+  // while allowing raw binary media uploads to course & community media endpoints
   const contentType = String(req.headers['content-type'] || '').toLowerCase();
   const xRequestedWith = String(req.headers['x-requested-with'] || '');
   const isCourseMediaUpload =
@@ -421,8 +425,12 @@ export function verifyOriginAndContentType(
     (contentType.startsWith('image/') ||
       contentType.startsWith('video/') ||
       contentType === 'application/octet-stream');
+  const isCommunityMediaUpload =
+    req.path === '/api/community/media' &&
+    (contentType.startsWith('image/') || contentType === 'application/octet-stream');
   if (
     !isCourseMediaUpload &&
+    !isCommunityMediaUpload &&
     req.body !== undefined &&
     !contentType.includes('application/json') &&
     xRequestedWith !== 'XMLHttpRequest'

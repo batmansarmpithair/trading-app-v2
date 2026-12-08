@@ -66,7 +66,7 @@ const PAGE_TO_PATH: Record<KeeplinePage, string> = {
 const KeeplineAuthenticatedApp: React.FC = () => {
   const { session, hydrating, pushIncomingNotifications } = useAuth();
   const [communityInitialTab, setCommunityInitialTab] = useState<
-    'live_chat' | 'discussions' | 'leaderboard'
+    'feed' | 'live_chat' | 'leaderboard'
   >(() => {
     if (
       typeof window !== 'undefined' &&
@@ -74,7 +74,7 @@ const KeeplineAuthenticatedApp: React.FC = () => {
     ) {
       return 'leaderboard';
     }
-    return 'discussions';
+    return 'feed';
   });
   const [activePage, setActivePage] = useState<KeeplinePage>(() => {
     if (typeof window !== 'undefined') {
@@ -132,8 +132,27 @@ const KeeplineAuthenticatedApp: React.FC = () => {
       if (window.location.pathname !== targetPath) {
         window.history.replaceState(null, '', targetPath);
       }
+      window.scrollTo({ top: 0, behavior: 'auto' });
     }
   }, []);
+
+  const prevUserIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const currUserId = session?.user.id ?? null;
+    if (currUserId && prevUserIdRef.current !== currUserId) {
+      if (
+        typeof window !== 'undefined' &&
+        (window.location.pathname === '/login' ||
+          window.location.hash === '#login' ||
+          window.location.hash === '#register')
+      ) {
+        setActivePage('dashboard');
+        window.history.replaceState(null, '', '/');
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      }
+    }
+    prevUserIdRef.current = currUserId;
+  }, [session?.user.id]);
 
   useEffect(() => {
     if (!session || typeof document === 'undefined') return;
@@ -262,7 +281,10 @@ const KeeplineAuthenticatedApp: React.FC = () => {
                 payload: msg.presence,
               });
             }
-          } else if (typeof msg.type === 'string' && msg.type.startsWith('chat:')) {
+          } else if (
+            typeof msg.type === 'string' &&
+            (msg.type.startsWith('chat:') || msg.type.startsWith('community:'))
+          ) {
             setLastChatWsEvent({
               seq: Date.now() + Math.random(),
               type: msg.type,
@@ -333,6 +355,7 @@ const KeeplineAuthenticatedApp: React.FC = () => {
 
   const particlesActive =
     activePage !== 'trading' &&
+    activePage !== 'dashboard' &&
     !session.settings.reducedMotion &&
     session.settings.animationsEnabled !== false;
 
@@ -360,6 +383,7 @@ const KeeplineAuthenticatedApp: React.FC = () => {
         {activePage === 'dashboard' && (
           <DashboardView
             instruments={instruments}
+            wsConnected={wsConnected}
             onNavigate={navigateToPage}
             onOpenLeaderboard={() => {
               setCommunityInitialTab('leaderboard');

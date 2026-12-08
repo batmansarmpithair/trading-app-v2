@@ -9,6 +9,10 @@ export function configureMediaRoot(customDir: string) {
   mediaRootDir = path.resolve(customDir);
 }
 
+export function getMediaRootDir(): string {
+  return mediaRootDir;
+}
+
 const ALLOWED_IMAGE_MIMES = new Map<string, string>([
   ['image/jpeg', '.jpg'],
   ['image/png', '.png'],

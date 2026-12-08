@@ -5,7 +5,11 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { createKeeplineApp } from '../../../server.ts';
+import WebSocket from 'ws';
+import {
+  attachKeeplineWebSocketServer,
+  createKeeplineApp,
+} from '../../../server.ts';
 import { configureMediaRoot } from '../courseMediaService.ts';
 import { setTestEmailTransport } from '../emailService.ts';
 import { setTestMarketDataOverride } from '../marketAdapter.ts';
@@ -14,6 +18,7 @@ import { configureStorePath, updateState } from '../store.ts';
 import type { CandlePoint } from '../types.ts';
 
 let server: http.Server;
+let wss: ReturnType<typeof attachKeeplineWebSocketServer>;
 let baseUrl = '';
 let tempDir = '';
 let storeFilePath = '';
@@ -188,6 +193,7 @@ describe('KEEPLINE End-to-End Platform, Market Data & Security Suite', () => {
 
     const app = createKeeplineApp();
     server = http.createServer(app);
+    wss = attachKeeplineWebSocketServer(server);
     await new Promise<void>((resolve) => {
       server.listen(0, '127.0.0.1', () => {
         const addr = server.address();
@@ -202,6 +208,10 @@ describe('KEEPLINE End-to-End Platform, Market Data & Security Suite', () => {
   after(async () => {
     setTestEmailTransport(null);
     setTestMarketDataOverride(null);
+    for (const c of wss.clients) {
+      c.terminate();
+    }
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (tempDir) {
       await fs.rm(tempDir, { recursive: true, force: true });
@@ -2020,5 +2030,441 @@ describe('KEEPLINE End-to-End Platform, Market Data & Security Suite', () => {
       )
     );
     assert.ok(lUserId);
+  });
+
+  it('19. delivers Twitter-style Community Feed, binary image upload, follows, privacy-safe trader profiles, real-time WS Global Chat with pagination, moderation rules, and closed-trade Leaderboard', async () => {
+    applyStandardMarketFixture();
+
+    // Unauthenticated access to Community endpoints must reject with 401
+    for (const ep of [
+      '/api/community/feed',
+      '/api/chat/messages',
+    ]) {
+      const unauthGet = await api(ep);
+      assert.equal(unauthGet.status, 401);
+    }
+    const unauthPost = await api('/api/community/posts', {
+      method: 'POST',
+      body: { content: 'Blocked unauth post' },
+    });
+    assert.equal(unauthPost.status, 401);
+
+    // Register two independent traders for clean social interaction testing
+    const regOne = await api('/api/auth/register', {
+      method: 'POST',
+      body: {
+        email: 'social.one@keepline.test',
+        password: 'Password123',
+        displayName: 'Social One',
+      },
+    });
+    assert.equal(regOne.status, 201);
+    const s1Cookie = regOne.sessionCookie!;
+    const s1Csrf = regOne.data.csrfToken;
+    const s1Token = regOne.data.token;
+    const s1UserId = regOne.data.user.id;
+    const s1Handle = regOne.data.profile.handle;
+
+    const regTwo = await api('/api/auth/register', {
+      method: 'POST',
+      body: {
+        email: 'social.two@keepline.test',
+        password: 'Password123',
+        displayName: 'Social Two',
+      },
+    });
+    assert.equal(regTwo.status, 201);
+    const s2Cookie = regTwo.sessionCookie!;
+    const s2Csrf = regTwo.data.csrfToken;
+    const s2Token = regTwo.data.token;
+    const s2UserId = regTwo.data.user.id;
+    const s2Handle = regTwo.data.profile.handle;
+
+    // Zero fake pre-seeded community posts exist
+    const emptyFeed = await api('/api/community/feed', { cookie: s1Cookie });
+    assert.equal(emptyFeed.status, 200);
+    assert.equal(emptyFeed.data.posts.length, 0);
+
+    // Invalid binary payload (non-image magic bytes) must fail with 400
+    const badMediaRes = await fetch(`${baseUrl}/api/community/media`, {
+      method: 'POST',
+      headers: {
+        Cookie: s2Cookie,
+        'X-CSRF-Token': s2Csrf,
+        'Content-Type': 'image/png',
+        'X-Media-Mime': 'image/png',
+        'X-Media-Filename': 'fake.png',
+      },
+      body: Buffer.from('not-a-valid-png-image', 'utf8'),
+    });
+    assert.equal(badMediaRes.status, 400);
+
+    // Valid PNG magic-byte screenshot upload -> 201 + safe media retrieval
+    const pngBytes = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+      'hex'
+    );
+    const okMediaRes = await fetch(`${baseUrl}/api/community/media`, {
+      method: 'POST',
+      headers: {
+        Cookie: s2Cookie,
+        'X-CSRF-Token': s2Csrf,
+        'Content-Type': 'image/png',
+        'X-Media-Mime': 'image/png',
+        'X-Media-Filename': 'btc-chart.png',
+      },
+      body: pngBytes,
+    });
+    assert.equal(okMediaRes.status, 201);
+    const uploadedMedia = (await okMediaRes.json()) as {
+      media: { id: string; url: string; mimeType: string };
+    };
+    assert.ok(uploadedMedia.media.id);
+    assert.ok(uploadedMedia.media.url.startsWith('/api/community/media/'));
+
+    const mediaGet = await fetch(`${baseUrl}${uploadedMedia.media.url}`, {
+      headers: { Cookie: s1Cookie },
+    });
+    assert.equal(mediaGet.status, 200);
+    assert.equal(mediaGet.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(mediaGet.headers.get('content-type'), 'image/png');
+
+    // Connect two authenticated WebSocket clients before posting & chatting
+    const wsBase = baseUrl.replace(/^http/, 'ws');
+    const wsEvents1: any[] = [];
+    const wsEvents2: any[] = [];
+
+    const connectWs = (token: string, events: any[]) =>
+      new Promise<WebSocket>((resolve, reject) => {
+        const socket = new WebSocket(`${wsBase}/ws`);
+        const timeout = setTimeout(
+          () => reject(new Error('WebSocket auth timed out')),
+          4000
+        );
+        socket.on('message', (buf) => {
+          try {
+            const parsed = JSON.parse(buf.toString());
+            events.push(parsed);
+            if (parsed.type === 'chat:auth_ok') {
+              clearTimeout(timeout);
+              resolve(socket);
+            }
+          } catch {
+            // ignore
+          }
+        });
+        socket.on('open', () => {
+          socket.send(JSON.stringify({ type: 'chat_auth', token }));
+        });
+        socket.on('error', reject);
+      });
+
+    const ws1 = await connectWs(s1Token, wsEvents1);
+    const ws2 = await connectWs(s2Token, wsEvents2);
+
+    try {
+      // Create feed post with Chart Reviews, symbol BTC-USD, #liquidity tag, and attached screenshot
+      const createPost = await api('/api/community/posts', {
+        method: 'POST',
+        cookie: s2Cookie,
+        csrfToken: s2Csrf,
+        body: {
+          title: 'BTC 4H Sweep Review',
+          content: 'Clean sweep above equal highs on BTC-USD with delta divergence #liquidity #btc',
+          category: 'Chart Reviews',
+          symbol: 'BTC-USD',
+          tags: ['liquidity'],
+          mediaIds: [uploadedMedia.media.id],
+        },
+      });
+      assert.equal(createPost.status, 201);
+      const postId = createPost.data.post.id;
+      assert.equal(createPost.data.post.category, 'Chart Reviews');
+      assert.equal(createPost.data.post.symbol, 'BTC-USD');
+      assert.ok(createPost.data.post.tags.includes('liquidity'));
+      assert.equal(createPost.data.post.media.length, 1);
+
+      // Verify ws1 received real-time community:post_created broadcast
+      await new Promise((r) => setTimeout(r, 80));
+      assert.ok(
+        wsEvents1.some(
+          (ev) => ev.type === 'community:post_created' && ev.post?.id === postId
+        )
+      );
+
+      // Symbol & hashtag search queries return Social Two's post with hydrated author & media
+      const bySymbol = await api('/api/community/feed?sort=latest&symbol=BTC-USD', {
+        cookie: s1Cookie,
+      });
+      assert.equal(bySymbol.status, 200);
+      assert.equal(bySymbol.data.posts.length, 1);
+      assert.equal(bySymbol.data.posts[0].author.handle, s2Handle);
+      assert.equal(bySymbol.data.posts[0].media.length, 1);
+
+      const byTag = await api('/api/community/feed?q=%23liquidity', {
+        cookie: s1Cookie,
+      });
+      assert.equal(byTag.status, 200);
+      assert.equal(byTag.data.posts.length, 1);
+
+      // Cross-user edit & delete rejected (403)
+      const forbiddenEdit = await api(`/api/community/posts/${postId}`, {
+        method: 'PATCH',
+        cookie: s1Cookie,
+        csrfToken: s1Csrf,
+        body: { content: 'Tampered content' },
+      });
+      assert.equal(forbiddenEdit.status, 403);
+
+      const forbiddenDelete = await api(`/api/community/posts/${postId}`, {
+        method: 'DELETE',
+        cookie: s1Cookie,
+        csrfToken: s1Csrf,
+      });
+      assert.equal(forbiddenDelete.status, 403);
+
+      // Author edit succeeds & stamps editedAt
+      const okEdit = await api(`/api/community/posts/${postId}`, {
+        method: 'PATCH',
+        cookie: s2Cookie,
+        csrfToken: s2Csrf,
+        body: {
+          content: 'Clean sweep above equal highs on BTC-USD — updated invalidation #liquidity',
+        },
+      });
+      assert.equal(okEdit.status, 200);
+      assert.ok(okEdit.data.post.editedAt);
+
+      // Social One likes, reposts, bookmarks, and writes root + nested comments
+      const likeRes = await api(`/api/community/posts/${postId}/like`, {
+        method: 'POST',
+        cookie: s1Cookie,
+        csrfToken: s1Csrf,
+        body: {},
+      });
+      assert.equal(likeRes.status, 200);
+      assert.equal(likeRes.data.likeCount, 1);
+      assert.equal(likeRes.data.likedByMe, true);
+
+      const repostRes = await api(`/api/community/posts/${postId}/repost`, {
+        method: 'POST',
+        cookie: s1Cookie,
+        csrfToken: s1Csrf,
+        body: {},
+      });
+      assert.equal(repostRes.status, 200);
+      assert.equal(repostRes.data.repostCount, 1);
+
+      const bookmarkRes = await api(`/api/community/posts/${postId}/bookmark`, {
+        method: 'POST',
+        cookie: s1Cookie,
+        csrfToken: s1Csrf,
+        body: {},
+      });
+      assert.equal(bookmarkRes.status, 200);
+      assert.equal(bookmarkRes.data.bookmarkedByMe, true);
+
+      const bookmarkedFeed = await api('/api/community/feed?bookmarked=true', {
+        cookie: s1Cookie,
+      });
+      assert.equal(bookmarkedFeed.status, 200);
+      assert.equal(bookmarkedFeed.data.posts.length, 1);
+
+      const rootComment = await api(`/api/community/posts/${postId}/comments`, {
+        method: 'POST',
+        cookie: s1Cookie,
+        csrfToken: s1Csrf,
+        body: { body: 'Solid risk framing around prior high.' },
+      });
+      assert.equal(rootComment.status, 201);
+      const replyComment = await api(`/api/community/posts/${postId}/comments`, {
+        method: 'POST',
+        cookie: s2Cookie,
+        csrfToken: s2Csrf,
+        body: {
+          body: 'Thanks — invalidated on 15m close above sweep wick.',
+          parentCommentId: rootComment.data.comment.id,
+        },
+      });
+      assert.equal(replyComment.status, 201);
+      assert.equal(replyComment.data.comment.parentCommentId, rootComment.data.comment.id);
+
+      // Follow graph: self-follow rejected (400), follow/following feed works
+      const selfFollow = await api(`/api/community/users/${s1UserId}/follow`, {
+        method: 'POST',
+        cookie: s1Cookie,
+        csrfToken: s1Csrf,
+        body: {},
+      });
+      assert.equal(selfFollow.status, 400);
+
+      const followRes = await api(`/api/community/users/${s2UserId}/follow`, {
+        method: 'POST',
+        cookie: s1Cookie,
+        csrfToken: s1Csrf,
+        body: {},
+      });
+      assert.equal(followRes.status, 200);
+      assert.equal(followRes.data.followerCount, 1);
+
+      const followingFeed = await api('/api/community/feed?sort=following', {
+        cookie: s1Cookie,
+      });
+      assert.equal(followingFeed.status, 200);
+      assert.ok(
+        followingFeed.data.posts.some((p: { id: string }) => p.id === postId)
+      );
+
+      // Privacy-safe trader profile: never leaks email, hides trading stats when private
+      const privSet = await api('/api/auth/settings', {
+        method: 'PATCH',
+        cookie: s2Cookie,
+        csrfToken: s2Csrf,
+        body: { privacy: { profileVisibility: 'private', shareStatsOnProfile: false } },
+      });
+      assert.equal(privSet.status, 200);
+
+      const viewProfile = await api(`/api/community/users/${s2Handle}`, {
+        cookie: s1Cookie,
+      });
+      assert.equal(viewProfile.status, 200);
+      assert.equal(viewProfile.data.profile.statsHiddenByPrivacy, true);
+      assert.equal(viewProfile.data.profile.tradingStats, null);
+      assert.equal(viewProfile.data.profile.email, undefined);
+      assert.equal(JSON.stringify(viewProfile.data).includes('social.two@keepline.test'), false);
+
+      // Real-time WS Global Chat + cursor pagination
+      ws2.send(JSON.stringify({ type: 'chat_send', body: 'WS msg 1: ES opening range tight' }));
+      await new Promise((r) => setTimeout(r, 60));
+      ws2.send(JSON.stringify({ type: 'chat_send', body: 'WS msg 2: Watching VWAP reclaim' }));
+      await new Promise((r) => setTimeout(r, 60));
+      ws2.send(JSON.stringify({ type: 'chat_send', body: 'WS msg 3: Keeping risk at 0.5R' }));
+      await new Promise((r) => setTimeout(r, 90));
+
+      const receivedChat1 = wsEvents1.filter((ev) => ev.type === 'chat:message');
+      assert.ok(receivedChat1.length >= 3);
+      assert.ok(
+        receivedChat1.some((ev) =>
+          String(ev.message?.body || '').includes('WS msg 3: Keeping risk at 0.5R')
+        )
+      );
+
+      // Verify cursor pagination (`before` & `limit`) returns strictly older messages
+      const pageOne = await api('/api/chat/messages?limit=2', { cookie: s1Cookie });
+      assert.equal(pageOne.status, 200);
+      assert.equal(pageOne.data.messages.length, 2);
+      assert.equal(pageOne.data.hasMore, true);
+      assert.ok(pageOne.data.nextCursor);
+      assert.ok((pageOne.data.presence?.onlineCount ?? 0) >= 2);
+
+      const pageTwo = await api(
+        `/api/chat/messages?limit=2&before=${encodeURIComponent(pageOne.data.nextCursor)}`,
+        { cookie: s1Cookie }
+      );
+      assert.equal(pageTwo.status, 200);
+      assert.ok(pageTwo.data.messages.length >= 1);
+      const p1Ids = new Set(pageOne.data.messages.map((m: { id: string }) => m.id));
+      assert.equal(
+        pageTwo.data.messages.some((m: { id: string }) => p1Ids.has(m.id)),
+        false
+      );
+
+      // Report & Admin Moderation + Configurable Community Rules
+      const repPost = await api('/api/community/report', {
+        method: 'POST',
+        cookie: s1Cookie,
+        csrfToken: s1Csrf,
+        body: {
+          targetType: 'post',
+          targetId: postId,
+          reason: 'Flagged for moderation E2E verification',
+        },
+      });
+      assert.equal(repPost.status, 201);
+      const reportId = repPost.data.report.id;
+
+      const adminLogin = await api('/api/auth/login', {
+        method: 'POST',
+        body: { email: 'joshiaseem6@gmail.com', password: 'Password123' },
+      });
+      assert.equal(adminLogin.status, 200);
+      const aCookie = adminLogin.sessionCookie!;
+      const aCsrf = adminLogin.data.csrfToken;
+
+      const adminOv = await api('/api/admin/overview', { cookie: aCookie });
+      assert.equal(adminOv.status, 200);
+      const enrichedRep = adminOv.data.reports.find(
+        (r: { id: string }) => r.id === reportId
+      );
+      assert.ok(enrichedRep);
+      assert.equal(enrichedRep.reporterHandle, s1Handle);
+      assert.equal(enrichedRep.targetAuthorHandle, s2Handle);
+      assert.ok(String(enrichedRep.targetSummary).includes('BTC 4H Sweep Review'));
+
+      const hideAction = await api(`/api/admin/reports/${reportId}`, {
+        method: 'PATCH',
+        cookie: aCookie,
+        csrfToken: aCsrf,
+        body: { action: 'hide_target', note: 'Hidden during moderation verification' },
+      });
+      assert.equal(hideAction.status, 200);
+      assert.equal(hideAction.data.report.status, 'resolved');
+
+      // Hidden post must vanish from Global Feed and emit WS community:post_deleted
+      await new Promise((r) => setTimeout(r, 80));
+      assert.ok(
+        wsEvents1.some(
+          (ev) => ev.type === 'community:post_deleted' && ev.postId === postId
+        )
+      );
+      const feedAfterHide = await api('/api/community/feed', { cookie: s1Cookie });
+      assert.equal(
+        feedAfterHide.data.posts.some((p: { id: string }) => p.id === postId),
+        false
+      );
+
+      // Update Community Rules and confirm persistence
+      const updateRules = await api('/api/admin/community/rules', {
+        method: 'PATCH',
+        cookie: aCookie,
+        csrfToken: aCsrf,
+        body: {
+          maxPostLength: 1500,
+          slowModeSeconds: 5,
+          guidelines: ['Document invalidation before posting setups.'],
+        },
+      });
+      assert.equal(updateRules.status, 200);
+      const rulesCheck = await api('/api/community/rules', { cookie: s1Cookie });
+      assert.equal(rulesCheck.status, 200);
+      assert.equal(rulesCheck.data.rules.maxPostLength, 1500);
+      assert.equal(rulesCheck.data.rules.slowModeSeconds, 5);
+
+      // Logout + re-login confirms follows persist across sessions
+      await api('/api/auth/logout', {
+        method: 'POST',
+        cookie: s1Cookie,
+        csrfToken: s1Csrf,
+        body: {},
+      });
+      const reloginOne = await api('/api/auth/login', {
+        method: 'POST',
+        body: { email: 'social.one@keepline.test', password: 'Password123' },
+      });
+      assert.equal(reloginOne.status, 200);
+      const followingAfterLogin = await api(
+        `/api/community/users/${s1Handle}/following`,
+        { cookie: reloginOne.sessionCookie! }
+      );
+      assert.equal(followingAfterLogin.status, 200);
+      assert.ok(
+        followingAfterLogin.data.users.some(
+          (u: { handle: string }) => u.handle === s2Handle
+        )
+      );
+    } finally {
+      ws1.close();
+      ws2.close();
+    }
   });
 });

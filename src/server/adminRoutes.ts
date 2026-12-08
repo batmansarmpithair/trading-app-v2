@@ -4,6 +4,7 @@ import {
   signMediaPlaybackUrl,
   validateAndSanitizeMediaUpload,
 } from './courseMediaService.ts';
+import { broadcastWsEvent } from './realtimeHub.ts';
 import { type AuthenticatedRequest, requireAuth, requireRole } from './security.ts';
 import { appendAuditLog, readState, updateState } from './store.ts';
 import { computePortfolioSnapshot } from './tradingEngine.ts';
@@ -186,10 +187,67 @@ export function createAdminRouter(): Router {
       const total = allUsers.length;
       const paged = allUsers.slice((page - 1) * limit, page * limit);
 
+      const enrichedReports = state.reports.slice(0, 120).map((r) => {
+        const reporterProfile = state.profiles.find((p) => p.userId === r.reporterUserId);
+        let targetSummary = '';
+        let targetAuthorId: string | undefined;
+        let targetAuthorHandle: string | undefined;
+        let targetRemoved = false;
+
+        if (r.targetType === 'post') {
+          const post = state.posts.find((p) => p.id === r.targetId);
+          if (post) {
+            targetSummary = post.title ? `${post.title} — ${post.body.slice(0, 120)}` : post.body.slice(0, 140);
+            targetAuthorId = post.userId;
+            targetAuthorHandle =
+              state.profiles.find((p) => p.userId === post.userId)?.handle ?? post.authorHandle;
+            targetRemoved = Boolean(post.hidden || post.deletedAt);
+          }
+        } else if (r.targetType === 'comment') {
+          const comment = state.comments.find((c) => c.id === r.targetId);
+          if (comment) {
+            targetSummary = comment.body.slice(0, 140);
+            targetAuthorId = comment.userId;
+            targetAuthorHandle =
+              state.profiles.find((p) => p.userId === comment.userId)?.handle ?? comment.authorHandle;
+            targetRemoved = Boolean(comment.hidden);
+          }
+        } else if (r.targetType === 'chat_message') {
+          const msg = state.globalChatMessages.find((m) => m.id === r.targetId);
+          if (msg) {
+            targetSummary = msg.body.slice(0, 140);
+            targetAuthorId = msg.userId;
+            targetAuthorHandle =
+              state.profiles.find((p) => p.userId === msg.userId)?.handle ?? msg.authorHandle;
+            targetRemoved = Boolean(msg.deleted);
+          }
+        } else if (r.targetType === 'user') {
+          const u = state.users.find((x) => x.id === r.targetId);
+          const p = state.profiles.find((x) => x.userId === r.targetId);
+          if (u) {
+            targetSummary = `@${p?.handle ?? u.email} (${u.status})`;
+            targetAuthorId = u.id;
+            targetAuthorHandle = p?.handle;
+            targetRemoved = u.status === 'suspended';
+          }
+        }
+
+        return {
+          ...r,
+          reporterHandle: reporterProfile?.handle ?? 'trader',
+          targetSummary: targetSummary || 'Target content unavailable',
+          targetAuthorId,
+          targetAuthorHandle,
+          targetRemoved,
+        };
+      });
+
       res.json({
         users: paged,
         pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
-        reports: state.reports.slice(0, 100),
+        reports: enrichedReports,
+        communityModerationActions: state.chatModerationActions.slice(0, 100),
+        communityRules: state.communityRules,
         auditLogs: state.auditLogs.slice(0, 120),
         xpRules: state.xpRules,
         waitlist: state.courseWaitlist.slice(0, 100),
@@ -372,38 +430,132 @@ export function createAdminRouter(): Router {
     }
   );
 
-  // Moderation Queue (Posts, Comments, Global Chat Messages)
+  // Moderation Queue (Posts, Comments, Global Chat Messages, Users)
   router.patch(
     '/admin/reports/:id',
     requireAuth,
     requireRole(...MODERATOR_ROLES),
     async (req: AuthenticatedRequest, res) => {
       const reportId = String(req.params.id);
-      const action = req.body?.action;
-      if (action !== 'hide_target' && action !== 'dismiss') {
-        return res.status(400).json({ error: 'Action must be hide_target or dismiss.' });
+      const action = String(req.body?.action || '');
+      if (!['hide_target', 'dismiss', 'mute_user', 'suspend_user'].includes(action)) {
+        return res.status(400).json({
+          error: 'Action must be hide_target, dismiss, mute_user, or suspend_user.',
+        });
       }
+
+      const muteMinutes = Math.min(10080, Math.max(15, Number(req.body?.minutes ?? 60)));
+      const note = String(req.body?.note || '').trim().slice(0, 240);
+
+      let wsDeletedPostId: string | undefined;
+      let wsDeletedChatId: string | undefined;
 
       const updated = await updateState((draft) => {
         const rep = draft.reports.find((r) => r.id === reportId);
         if (!rep) return null;
-        rep.status = action === 'hide_target' ? 'resolved' : 'dismissed';
+        const nowIso = new Date().toISOString();
+        rep.status = action === 'dismiss' ? 'dismissed' : 'resolved';
         rep.reviewedBy = req.authUser!.id;
-        if (action === 'hide_target') {
-          if (rep.targetType === 'post') {
-            const p = draft.posts.find((x) => x.id === rep.targetId);
-            if (p) p.hidden = true;
-          } else if (rep.targetType === 'comment') {
-            const c = draft.comments.find((x) => x.id === rep.targetId);
-            if (c) c.hidden = true;
-          } else if (rep.targetType === 'chat_message') {
-            const m = draft.globalChatMessages.find((x) => x.id === rep.targetId);
-            if (m) {
-              m.deleted = true;
-              m.deletedBy = req.authUser!.id;
+        rep.reviewedAt = nowIso;
+        if (note) rep.resolutionNote = note;
+
+        let targetAuthorId: string | undefined;
+
+        if (rep.targetType === 'post') {
+          const p = draft.posts.find((x) => x.id === rep.targetId);
+          if (p) {
+            targetAuthorId = p.userId;
+            if (action !== 'dismiss') {
+              p.hidden = true;
+              p.deletedAt = nowIso;
+              wsDeletedPostId = p.id;
+              draft.chatModerationActions.unshift({
+                id: `cmod-${Date.now()}`,
+                postId: p.id,
+                targetUserId: p.userId,
+                moderatorId: req.authUser!.id,
+                action: 'hide_post',
+                reason: note || rep.reason,
+                createdAt: nowIso,
+              });
             }
           }
+        } else if (rep.targetType === 'comment') {
+          const c = draft.comments.find((x) => x.id === rep.targetId);
+          if (c) {
+            targetAuthorId = c.userId;
+            if (action !== 'dismiss') {
+              c.hidden = true;
+              draft.chatModerationActions.unshift({
+                id: `cmod-${Date.now()}`,
+                commentId: c.id,
+                targetUserId: c.userId,
+                moderatorId: req.authUser!.id,
+                action: 'hide_comment',
+                reason: note || rep.reason,
+                createdAt: nowIso,
+              });
+            }
+          }
+        } else if (rep.targetType === 'chat_message') {
+          const m = draft.globalChatMessages.find((x) => x.id === rep.targetId);
+          if (m) {
+            targetAuthorId = m.userId;
+            if (action !== 'dismiss') {
+              m.deleted = true;
+              m.deletedBy = req.authUser!.id;
+              wsDeletedChatId = m.id;
+              draft.chatModerationActions.unshift({
+                id: `cmod-${Date.now()}`,
+                messageId: m.id,
+                targetUserId: m.userId,
+                moderatorId: req.authUser!.id,
+                action: 'delete_message',
+                reason: note || rep.reason,
+                createdAt: nowIso,
+              });
+            }
+          }
+        } else if (rep.targetType === 'user') {
+          targetAuthorId = rep.targetId;
         }
+
+        if (action === 'mute_user' && targetAuthorId) {
+          const targetUser = draft.users.find((u) => u.id === targetAuthorId);
+          if (targetUser && targetUser.role !== 'super_admin') {
+            targetUser.mutedUntil = new Date(Date.now() + muteMinutes * 60_000).toISOString();
+            targetUser.muteReason = note || rep.reason;
+            draft.chatModerationActions.unshift({
+              id: `cmod-${Date.now()}-m`,
+              targetUserId: targetUser.id,
+              moderatorId: req.authUser!.id,
+              action: 'mute_user',
+              reason: note || rep.reason,
+              expiresAt: targetUser.mutedUntil,
+              createdAt: nowIso,
+            });
+          }
+        } else if (action === 'suspend_user' && targetAuthorId) {
+          const targetUser = draft.users.find((u) => u.id === targetAuthorId);
+          if (
+            targetUser &&
+            targetUser.id !== req.authUser!.id &&
+            targetUser.role !== 'super_admin'
+          ) {
+            targetUser.status = 'suspended';
+            targetUser.updatedAt = nowIso;
+            draft.sessions = draft.sessions.filter((s) => s.userId !== targetUser.id);
+            draft.chatModerationActions.unshift({
+              id: `cmod-${Date.now()}-s`,
+              targetUserId: targetUser.id,
+              moderatorId: req.authUser!.id,
+              action: 'suspend_user',
+              reason: note || rep.reason,
+              createdAt: nowIso,
+            });
+          }
+        }
+
         appendAuditLog(draft, {
           userId: req.authUser!.id,
           action: `moderation_${action}`,
@@ -413,7 +565,78 @@ export function createAdminRouter(): Router {
         return rep;
       });
       if (!updated) return res.status(404).json({ error: 'Report not found.' });
+      if (wsDeletedPostId) {
+        broadcastWsEvent(
+          { type: 'community:post_deleted', postId: wsDeletedPostId },
+          { requireAuth: true }
+        );
+      }
+      if (wsDeletedChatId) {
+        broadcastWsEvent(
+          { type: 'chat:deleted', messageId: wsDeletedChatId },
+          { requireAuth: true }
+        );
+      }
       res.json({ report: updated });
+    }
+  );
+
+  // Configurable Community Rules & Limits
+  router.patch(
+    '/admin/community/rules',
+    requireAuth,
+    requireRole(...MODERATOR_ROLES),
+    async (req: AuthenticatedRequest, res) => {
+      const body = req.body || {};
+      const updated = await updateState((draft) => {
+        if (body.maxPostLength !== undefined) {
+          const n = Math.round(Number(body.maxPostLength));
+          if (Number.isFinite(n) && n >= 200 && n <= 5000) {
+            draft.communityRules.maxPostLength = n;
+          }
+        }
+        if (body.maxChatLength !== undefined) {
+          const n = Math.round(Number(body.maxChatLength));
+          if (Number.isFinite(n) && n >= 100 && n <= 1000) {
+            draft.communityRules.maxChatLength = n;
+          }
+        }
+        if (body.maxImagesPerPost !== undefined) {
+          const n = Math.round(Number(body.maxImagesPerPost));
+          if (Number.isFinite(n) && n >= 1 && n <= 8) {
+            draft.communityRules.maxImagesPerPost = n;
+          }
+        }
+        if (body.maxImageMb !== undefined) {
+          const n = Math.round(Number(body.maxImageMb));
+          if (Number.isFinite(n) && n >= 1 && n <= 15) {
+            draft.communityRules.maxImageMb = n;
+          }
+        }
+        if (typeof body.allowImageUploads === 'boolean') {
+          draft.communityRules.allowImageUploads = body.allowImageUploads;
+        }
+        if (body.slowModeSeconds !== undefined) {
+          const n = Math.round(Number(body.slowModeSeconds));
+          if (Number.isFinite(n) && n >= 0 && n <= 120) {
+            draft.communityRules.slowModeSeconds = n;
+          }
+        }
+        if (Array.isArray(body.guidelines)) {
+          draft.communityRules.guidelines = body.guidelines
+            .map((g: unknown) => String(g || '').trim().slice(0, 240))
+            .filter((g: string) => g.length >= 4)
+            .slice(0, 8);
+        }
+        appendAuditLog(draft, {
+          userId: req.authUser!.id,
+          action: 'admin_community_rules_updated',
+          resource: 'communityRules',
+          details: 'Updated community moderation limits and guidelines',
+        });
+        return draft.communityRules;
+      });
+      res.json({ rules: updated });
     }
   );
 

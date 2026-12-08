@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseState } from './types.ts';
 import {
+  DEFAULT_COMMUNITY_RULES,
   DEFAULT_XP_RULES,
   INITIAL_INSTRUMENT_CATALOG,
   SEED_ACADEMY_CHALLENGES,
@@ -49,6 +50,7 @@ async function ensureStoreLoaded(): Promise<DatabaseState> {
     const needsSchemaV3Migration = (parsed.schemaVersion ?? 1) < 3;
     const needsSchemaV4Migration = (parsed.schemaVersion ?? 1) < 4;
     const needsSchemaV5Migration = (parsed.schemaVersion ?? 1) < 5;
+    const needsSchemaV6Migration = (parsed.schemaVersion ?? 1) < 6;
 
     const mergedCourses =
       needsSchemaV2Migration || !parsed.courses?.length || parsed.courses.length < SEED_COURSES.length
@@ -136,10 +138,20 @@ async function ensureStoreLoaded(): Promise<DatabaseState> {
       challengeType: c.challengeType ?? ('email_verify' as const),
     }));
 
+    const migratedPosts = (parsed.posts ?? [])
+      .filter((p) => !p.userId.startsWith('system-'))
+      .map((p) => ({
+        ...p,
+        repostUserIds: p.repostUserIds ?? [],
+        bookmarkUserIds: p.bookmarkUserIds ?? [],
+        tags: p.tags ?? [],
+        mediaIds: p.mediaIds ?? [],
+      }));
+
     cachedState = {
       ...defaults,
       ...parsed,
-      schemaVersion: 5,
+      schemaVersion: 6,
       users: migratedUsers,
       profiles: migratedProfiles,
       settings: migratedSettings,
@@ -152,6 +164,12 @@ async function ensureStoreLoaded(): Promise<DatabaseState> {
       userAchievements: dedupedUserAchievements,
       notifications: migratedNotifications,
       channels: mergedChannels,
+      posts: migratedPosts,
+      communityMedia: parsed.communityMedia ?? [],
+      communityFollows: parsed.communityFollows ?? [],
+      communityRules: parsed.communityRules
+        ? { ...DEFAULT_COMMUNITY_RULES, ...parsed.communityRules }
+        : { ...DEFAULT_COMMUNITY_RULES },
       xpRules: parsed.xpRules ? { ...DEFAULT_XP_RULES, ...parsed.xpRules } : DEFAULT_XP_RULES,
       academyChallenges: parsed.academyChallenges?.length
         ? parsed.academyChallenges
@@ -178,7 +196,8 @@ async function ensureStoreLoaded(): Promise<DatabaseState> {
       needsSchemaV2Migration ||
       needsSchemaV3Migration ||
       needsSchemaV4Migration ||
-      needsSchemaV5Migration
+      needsSchemaV5Migration ||
+      needsSchemaV6Migration
     ) {
       await persistAtomic(cachedState);
     }

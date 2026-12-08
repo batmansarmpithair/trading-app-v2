@@ -6,6 +6,8 @@ export interface OnlineChatClient {
   userId?: string;
   handle?: string;
   displayName?: string;
+  avatarUrl?: string;
+  verified?: boolean;
   level?: number;
   role?: UserRole;
 }
@@ -24,6 +26,8 @@ export function updateWsClientAuth(
   client.userId = info.userId;
   client.handle = info.handle;
   client.displayName = info.displayName;
+  client.avatarUrl = info.avatarUrl;
+  client.verified = info.verified;
   client.level = info.level;
   client.role = info.role;
   broadcastOnlinePresence();
@@ -37,7 +41,15 @@ export function unregisterWsClient(client: OnlineChatClient) {
 export function getOnlinePresenceSummary() {
   const uniqueUsers = new Map<
     string,
-    { userId: string; handle: string; displayName: string; level: number; role: UserRole }
+    {
+      userId: string;
+      handle: string;
+      displayName: string;
+      avatarUrl?: string;
+      verified?: boolean;
+      level: number;
+      role: UserRole;
+    }
   >();
   for (const c of clients) {
     if (c.userId && c.handle) {
@@ -45,6 +57,8 @@ export function getOnlinePresenceSummary() {
         userId: c.userId,
         handle: c.handle,
         displayName: c.displayName || c.handle,
+        avatarUrl: c.avatarUrl,
+        verified: c.verified,
         level: c.level ?? 1,
         role: c.role ?? 'member',
       });

@@ -729,11 +729,30 @@ export interface CourseWaitlistSignup {
 }
 
 // --- Community & Global Live Chat ---
+export type CommunityCategory =
+  | 'Market Analysis'
+  | 'Trade Ideas'
+  | 'Chart Reviews'
+  | 'Risk Management'
+  | 'Education'
+  | 'General Discussion';
+
 export interface CommunityChannel {
   id: string;
   slug: string;
   name: string;
   description: string;
+}
+
+export interface CommunityPostMedia {
+  id: string;
+  userId: string;
+  postId?: string;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  storageKey: string;
+  createdAt: string;
 }
 
 export interface CommunityPost {
@@ -745,10 +764,19 @@ export interface CommunityPost {
   title: string;
   body: string;
   setupTag: string;
+  category?: CommunityCategory;
+  symbol?: string;
+  tags?: string[];
+  mediaIds?: string[];
   likesUserIds: string[];
+  repostUserIds?: string[];
+  bookmarkUserIds?: string[];
   reactions?: Record<string, string[]>;
   pinned: boolean;
   hidden: boolean;
+  editedAt?: string;
+  deletedAt?: string;
+  updatedAt?: string;
   createdAt: string;
 }
 
@@ -760,7 +788,24 @@ export interface CommunityComment {
   authorHandle: string;
   body: string;
   hidden: boolean;
+  editedAt?: string;
   createdAt: string;
+}
+
+export interface CommunityFollow {
+  followerId: string;
+  followingId: string;
+  createdAt: string;
+}
+
+export interface CommunityRulesConfig {
+  maxPostLength: number;
+  maxChatLength: number;
+  maxImagesPerPost: number;
+  maxImageMb: number;
+  allowImageUploads: boolean;
+  slowModeSeconds: number;
+  guidelines: string[];
 }
 
 export interface GlobalChatMessage {
@@ -770,11 +815,14 @@ export interface GlobalChatMessage {
   authorName: string;
   authorLevel: number;
   authorRole: UserRole;
+  avatarUrl?: string;
+  verified?: boolean;
   body: string;
   replyToId?: string;
   reactions: Record<string, string[]>;
   deleted: boolean;
   deletedBy?: string;
+  editedAt?: string;
   createdAt: string;
 }
 
@@ -782,8 +830,17 @@ export interface ChatModerationAction {
   id: string;
   targetUserId?: string;
   messageId?: string;
+  postId?: string;
+  commentId?: string;
   moderatorId: string;
-  action: 'delete_message' | 'mute_user' | 'unmute_user' | 'suspend_user';
+  action:
+    | 'delete_message'
+    | 'mute_user'
+    | 'unmute_user'
+    | 'suspend_user'
+    | 'restore_user'
+    | 'hide_post'
+    | 'hide_comment';
   reason: string;
   expiresAt?: string;
   createdAt: string;
@@ -803,6 +860,8 @@ export interface ContentReport {
   reason: string;
   status: 'open' | 'resolved' | 'dismissed';
   reviewedBy?: string;
+  reviewedAt?: string;
+  resolutionNote?: string;
   createdAt: string;
 }
 
@@ -894,6 +953,9 @@ export interface DatabaseState {
   channels: CommunityChannel[];
   posts: CommunityPost[];
   comments: CommunityComment[];
+  communityMedia: CommunityPostMedia[];
+  communityFollows: CommunityFollow[];
+  communityRules: CommunityRulesConfig;
   globalChatMessages: GlobalChatMessage[];
   chatModerationActions: ChatModerationAction[];
   userBlocks: UserBlock[];

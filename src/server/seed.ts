@@ -3,6 +3,7 @@ import type {
   Achievement,
   CandlePoint,
   CommunityChannel,
+  CommunityRulesConfig,
   Course,
   DatabaseState,
   Drill,
@@ -1325,11 +1326,23 @@ export const SEED_CHANNELS: CommunityChannel[] = [
   },
 ];
 
-export function createInitialSeedState(): DatabaseState {
-  const now = new Date().toISOString();
+export const DEFAULT_COMMUNITY_RULES: CommunityRulesConfig = {
+  maxPostLength: 2000,
+  maxChatLength: 500,
+  maxImagesPerPost: 4,
+  maxImageMb: 5,
+  allowImageUploads: true,
+  slowModeSeconds: 0,
+  guidelines: [
+    'Share process-driven analysis, trade reasoning, invalidation levels, and risk lessons.',
+    'Do not spam, solicit signals, impersonate staff, or post fabricated performance claims.',
+    'Respect fellow traders in Global Feed and Global Chat; report abuse for moderator review.',
+  ],
+};
 
+export function createInitialSeedState(): DatabaseState {
   return {
-    schemaVersion: 4,
+    schemaVersion: 6,
     users: [],
     sessions: [],
     verificationTokens: [],
@@ -1373,41 +1386,13 @@ export function createInitialSeedState(): DatabaseState {
     coursePurchases: [],
     refunds: [],
     courseWaitlist: [],
-    // Community & Live Chat
+    // Community & Live Chat — starts strictly empty of fake posts or fake messages
     channels: SEED_CHANNELS,
-    posts: [
-      {
-        id: 'pst-seed-1',
-        channelId: 'chn-risk',
-        userId: 'system-curriculum',
-        authorHandle: 'Keepline Desk',
-        authorLevel: 10,
-        title: 'Why 1% Fixed Fractional Risk Survives 12-Trade Drawdowns',
-        body: 'Even strategies with a 55% win rate routinely experience 6 to 8 consecutive losses over 200 executions. Keeping risk fixed at 1% per trade limits an 8-loss streak to roughly -7.7% rather than a career-ending -40% hole.',
-        setupTag: 'Risk Architecture',
-        likesUserIds: [],
-        reactions: {},
-        pinned: true,
-        hidden: false,
-        createdAt: now,
-      },
-      {
-        id: 'pst-seed-2',
-        channelId: 'chn-macro',
-        userId: 'system-curriculum',
-        authorHandle: 'Keepline Desk',
-        authorLevel: 10,
-        title: 'Anchoring 4H Structure Before 15M Execution',
-        body: 'Before entering any intraday setup in the Trading Desk, check whether the 4H chart is expanding or compressing inside prior session ranges. Context dictates whether breakouts or mean-reversion fills have higher expectancy.',
-        setupTag: 'Market Structure',
-        likesUserIds: [],
-        reactions: {},
-        pinned: false,
-        hidden: false,
-        createdAt: now,
-      },
-    ],
+    posts: [],
     comments: [],
+    communityMedia: [],
+    communityFollows: [],
+    communityRules: { ...DEFAULT_COMMUNITY_RULES },
     globalChatMessages: [],
     chatModerationActions: [],
     userBlocks: [],

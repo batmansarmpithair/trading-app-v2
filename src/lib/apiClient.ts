@@ -108,6 +108,56 @@ export async function uploadBinaryMedia<T>(path: string, file: File): Promise<T>
   return parsed as T;
 }
 
+export function uploadCommunityMediaWithProgress<T>(
+  file: File,
+  onProgress?: (pct: number) => void
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/community/media', true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+    xhr.setRequestHeader('X-Media-Mime', file.type || 'application/octet-stream');
+    xhr.setRequestHeader('X-Media-Filename', file.name || 'chart.png');
+    if (memoryBearerToken) {
+      xhr.setRequestHeader('Authorization', `Bearer ${memoryBearerToken}`);
+    }
+    if (memoryCsrfToken) {
+      xhr.setRequestHeader('X-CSRF-Token', memoryCsrfToken);
+    }
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onProgress) {
+        onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+      }
+    };
+
+    xhr.onload = () => {
+      let parsed: unknown = {};
+      try {
+        parsed = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+      } catch {
+        parsed = { error: xhr.responseText || 'Upload failed' };
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.(100);
+        resolve(parsed as T);
+      } else {
+        const msg =
+          (parsed as { error?: string })?.error || `Upload failed (${xhr.status})`;
+        reject(new ApiError(msg, xhr.status));
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(new ApiError('Network error during image upload.', 0));
+    };
+
+    xhr.send(file);
+  });
+}
+
 export async function downloadAuthenticatedFile(
   path: string,
   filename: string

@@ -20,6 +20,10 @@ export type FluidTypeProps = {
   mark?: { paths: string[]; cut?: string; cutWidth?: number };
   /** The colour of the letter outlines. */
   outline?: string;
+  /** Relative scale factor for the rendered wordmark (0.25 to 1.2). */
+  scale?: number;
+  /** Vertical offset as a fraction of container height (e.g. -0.05 moves slightly upward). */
+  offsetY?: number;
   className?: string;
 };
 
@@ -191,9 +195,11 @@ void main() {
     vec2 rd = (n.xy * 2.0 + normalize(vel + 1e-5) * 1.5) * uMaskTexel * (0.5 + uDisp * 10.0) * mix(0.3, 1.0, body);
     vec3 rgbRim = vec3(edgeAt(rq + rd), edgeAt(rq), edgeAt(rq - rd));
     rim = mix(vec3(dot(rgbRim, vec3(0.333))), rgbRim, 0.6) * smoothstep(0.03, 0.3, weight) * (0.5 + fres);
-    // Inside the letters the glass shows in full; outside it's a dark, tinted smoke (the same light, mostly drained of
-    // colour) that thins out towards its edges.
-    float show = mix(spill * smoothstep(0.02, 0.45, weight), 1.0, inside);
+    float outsideMask = smoothstep(0.001, 0.05, spill);
+    float rimClip = mix(max(inside, edge), 1.0, outsideMask);
+    rim *= rimClip;
+    // Inside the letters the glass shows in full; outside it only appears when spill > 0.
+    float show = mix(spill * smoothstep(0.02, 0.45, weight) * outsideMask, 1.0, inside);
     col = mix(mix(vec3(dot(col, vec3(0.3, 0.59, 0.11))), col, 0.45) * 0.7, col, inside);
     rgb = col * cover * show;
     // A little darkening under the glass, so it has a body even where it catches no light.
@@ -238,14 +244,16 @@ export function FluidType({
   aberration = 50,
   mark,
   outline = "rgba(255,255,255,0.2)",
+  scale = 1,
+  offsetY = 0,
   className = "",
 }: FluidTypeProps) {
   const host = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const [fallbackActive, setFallbackActive] = useState(false);
-  const settings = useRef({ colors, spill, linger, swirl, aberration, outline });
+  const settings = useRef({ colors, spill, linger, swirl, aberration, outline, scale, offsetY });
   useEffect(() => {
-    settings.current = { colors, spill, linger, swirl, aberration, outline };
+    settings.current = { colors, spill, linger, swirl, aberration, outline, scale, offsetY };
   });
   const text = lines.join("\n");
   const markKey = mark ? JSON.stringify(mark) : "";
@@ -394,16 +402,18 @@ export function FluidType({
         const cap = g.measureText("H").actualBoundingBoxAscent;
         return g.measureText(words[i]).width + (logo && i === 0 ? cap * MARK + px * GAP : 0);
       };
-      // Size the type so the longest line fills about nine tenths of the width, and all lines fit the height.
+      // Size the type scaled by settings.scale so it remains centered and clean.
+      const curScale = Math.max(0.25, Math.min(1.2, settings.current.scale ?? 1));
+      const curOffsetY = settings.current.offsetY ?? 0;
       const widest = Math.max(...words.map((_, i) => widthAt(100, i)));
       const size = Math.min(
-        (c.width * 0.92 * 100) / Math.max(1, widest),
-        (c.height * 0.86) / (words.length * 0.86),
+        (c.width * 0.92 * curScale * 100) / Math.max(1, widest),
+        (c.height * 0.86 * curScale) / (words.length * 0.86),
       );
       font(size);
       const cap = g.measureText("H").actualBoundingBoxAscent;
       const lead = size * 0.86;
-      const top = c.height / 2 - (lead * (words.length - 1)) / 2;
+      const top = c.height * (0.5 + curOffsetY) - (lead * (words.length - 1)) / 2;
       g.textAlign = "left";
       g.textBaseline = "alphabetic";
       g.fillStyle = "rgb(255,0,0)";
@@ -485,8 +495,9 @@ export function FluidType({
       const f = dt * 60;
       const moved = Math.hypot(mouse.x - prevMouse.x, mouse.y - prevMouse.y);
       idle = moved > 0.5 ? 0 : idle + dt;
-      // The original's brush: 0 to 70 CSS pixels, full size at 90 pixels a frame.
-      let radius = 70 * Math.min(moved / 90, 1);
+      // The brush scales subtly with wordmark size: full size at 90 pixels a frame.
+      const curScale = Math.max(0.25, Math.min(1.2, settings.current.scale ?? 1));
+      let radius = 70 * (0.55 + 0.45 * curScale) * Math.min(moved / 90, 1);
       if (!seen) radius = 0;
       radius = (radius / Math.max(1, H)) * curr.h;
       const fade = Math.min(Math.max((idle - 0.25) * 2, 0), 1);
@@ -612,12 +623,14 @@ export function FluidType({
       const dt = Math.min(1 / 20, Math.max(1 / 240, (now - then) / 1000));
       then = now;
       if (!still) {
-        // The opening sweep: a loose figure across the words, so the effect shows before anyone touches it.
+        // The opening sweep tracks directly across the centered wordmark.
         if (intro >= 0 && !pointing) {
           const t = (now - intro) / 2600;
+          const curScale = Math.max(0.25, Math.min(1.2, settings.current.scale ?? 1));
+          const curOffsetY = settings.current.offsetY ?? 0;
           if (t <= 1) {
-            mouse.x = W * (0.14 + 0.72 * t);
-            mouse.y = H * (0.5 + Math.sin(t * Math.PI * 2.5) * 0.12);
+            mouse.x = W * (0.5 - 0.36 * curScale + 0.72 * curScale * t);
+            mouse.y = H * (0.5 + curOffsetY + Math.sin(t * Math.PI * 2.5) * 0.08 * curScale);
             if (!seen) {
               prevMouse.x = mouse.x;
               prevMouse.y = mouse.y;
@@ -703,7 +716,7 @@ export function FluidType({
       Object.values(P).forEach((p) => gl.deleteProgram(p.p));
       shaders.forEach((s) => gl.deleteShader(s));
     };
-  }, [text, markKey]);
+  }, [text, markKey, scale, offsetY]);
 
   return (
     <div ref={host} className={`relative h-full w-full touch-pan-y ${className}`}>
@@ -712,12 +725,16 @@ export function FluidType({
         <div
           aria-hidden="true"
           className="absolute inset-0 flex flex-col items-center justify-center px-6 text-center select-none"
+          style={{ transform: `translateY(${(offsetY * 100).toFixed(1)}%)` }}
         >
           {lines.map((line) => (
             <span
               key={line}
-              className="text-[clamp(3.5rem,14vw,11rem)] leading-[0.88] font-bold tracking-[-0.04em] text-transparent"
-              style={{ WebkitTextStroke: "1.5px rgba(255,255,255,0.28)" }}
+              className="leading-[0.88] font-bold tracking-[-0.04em] text-transparent"
+              style={{
+                fontSize: `calc(clamp(2.4rem, 11vw, 8.5rem) * ${scale})`,
+                WebkitTextStroke: "1.5px rgba(255,255,255,0.28)",
+              }}
             >
               {line}
             </span>
